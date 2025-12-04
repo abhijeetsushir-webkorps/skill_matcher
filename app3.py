@@ -3,6 +3,7 @@ import os
 from flask import Flask, request, jsonify
 from openai import OpenAI
 from dotenv import load_dotenv
+import json
 
 # Load environment variables
 load_dotenv()
@@ -47,26 +48,81 @@ Rules:
 
 # ------------------- Endpoints -------------------
 
+
+@app.route("/nearest_skills", methods=["POST"])
+def nearest_skills():
+    """
+    Returns top-k closest skills (only the skill names, no scores).
+    """
+    data = request.json
+    skill = data.get("skill")
+    top_k = int(data.get("top_k", 5))
+
+    if not skill:
+        return jsonify({"error": "skill is required"}), 400
+
+    # Prompt asking LLM to return ONLY list of skill strings
+    prompt = f"""
+You are an expert skill similarity engine.
+
+Task:
+Given the skill: "{skill}"
+Return ONLY the top {top_k} most related skills.
+
+Rules:
+- Return a pure JSON list of strings.
+- DO NOT return any explanation.
+- DO NOT return numbers or similarity scores.
+Example of correct output:
+["SkillA", "SkillB", "SkillC"]
+"""
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": "You return JSON only."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0
+    )
+
+    raw_output = response.choices[0].message.content.strip()
+
+    # Safely parse JSON list from LLM
+    try:
+        skills_list = json.loads(raw_output)
+    except:
+        return jsonify({"error": "Invalid LLM response", "raw": raw_output}), 500
+
+    return jsonify(skills_list)
+
+
 @app.route("/similarity", methods=["POST"])
 def similarity():
-    """Compare two skills"""
+    """
+    Returns LLM-based similarity score (0–1) between two skills.
+    """
     data = request.json
     skill1 = data.get("skill1")
     skill2 = data.get("skill2")
 
     if not skill1 or not skill2:
-        return jsonify({"error": "Both skill1 and skill2 are required"}), 400
+        return jsonify({"error": "skill1 and skill2 are required"}), 400
 
     score = compute_llm_similarity(skill1, skill2)
-    return jsonify({"skill1": skill1, "skill2": skill2, "similarity_score": score})
 
-@app.route("/match_score", methods=["POST"])
-def match_score():
+    return jsonify({"similarity_score": round(score, 4)})
+
+
+
+@app.route("/jd_cp_match", methods=["POST"])
+def jd_cp_match():
     """
-    Compare candidate skills vs job skills (up to 10 each)
+    Compare up to 10 candidate skills vs job skills.
+
     Returns:
-    - similarity_matrix: each candidate vs each job skill
-    - average_score: mean of max similarity for each candidate
+    - overall_match_score: LLM-based similarity score (0–1)
+    - exact_match_score: ratio of exact matches (case-insensitive)
     """
     data = request.json
     candidate_skills = data.get("candidate_skills", [])
@@ -75,51 +131,90 @@ def match_score():
     if not candidate_skills or not job_skills:
         return jsonify({"error": "Both candidate_skills and job_skills are required"}), 400
 
-    # Limit to 10 each to avoid too many API calls
-    candidate_skills = candidate_skills[:10]
-    job_skills = job_skills[:10]
+    # Normalize & limit input
+    candidate_skills = [s.strip() for s in candidate_skills][:10]
+    job_skills = [s.strip() for s in job_skills][:10]
 
+    # ---------- EXACT MATCH SCORE ----------
+    
+    cand_lower = [s.lower() for s in candidate_skills]
+    job_lower = [s.lower() for s in job_skills]
+
+    exact_matches = sum(1 for s in cand_lower if s in job_lower)
+    exact_match_score = round(exact_matches / len(candidate_skills), 4)
+
+
+    # ---------- LLM SIMILARITY SCORE (OVERALL) ----------
+    
     similarity_matrix = []
     for c_skill in candidate_skills:
         row = []
         for j_skill in job_skills:
             score = compute_llm_similarity(c_skill, j_skill)
-            row.append(round(score, 4))
+            row.append(score)
         similarity_matrix.append(row)
 
-    # Average of max similarity for each candidate
+    # Average of max match for each candidate
     max_per_candidate = [max(row) for row in similarity_matrix]
-    average_score = round(sum(max_per_candidate)/len(max_per_candidate), 4)
+    overall_score = round(sum(max_per_candidate) / len(max_per_candidate), 4)
 
+    # ---------- RESPONSE ----------
     return jsonify({
-        "candidate_skills": candidate_skills,
-        "job_skills": job_skills,
-        "similarity_matrix": similarity_matrix,
-        "average_match_score": average_score
+        "overall_match_score": overall_score,
+        "exact_match_score": exact_match_score
     })
 
-@app.route("/nearest_skills", methods=["POST"])
-def nearest_skills():
-    """
-    Returns top-k closest skills from job skills for a given candidate skill.
-    """
+
+@app.route("/jd_cp_array", methods=["POST"])
+def jd_cp_array():
     data = request.json
-    skill = data.get("skill")
+    candidate_skills = data.get("candidate_skills", [])
     job_skills = data.get("job_skills", [])
-    top_k = int(data.get("top_k", 5))
 
-    if not skill or not job_skills:
-        return jsonify({"error": "Both skill and job_skills are required"}), 400
+    if not candidate_skills or not job_skills:
+        return jsonify({"error": "Both candidate_skills and job_skills are required"}), 400
 
-    scores = []
-    for j_skill in job_skills:
-        score = compute_llm_similarity(skill, j_skill)
-        scores.append({"skill": j_skill, "score": round(score, 4)})
+    # Limit to 10 each
+    candidate_skills = candidate_skills[:10]
+    job_skills = job_skills[:10]
 
-    # Sort descending and take top-k
-    scores = sorted(scores, key=lambda x: x["score"], reverse=True)[:top_k]
+    skill_match_scores = []
+    numeric_scores = []
+    exact_matches = 0
+    total_pairs = len(job_skills) * len(candidate_skills)
 
-    return jsonify({"skill": skill, "nearest_skills": scores})
+    for j in job_skills:
+        for c in candidate_skills:
+            score = compute_llm_similarity(j, c)  # returns 0–1
+
+            # convert to 0–100
+            match_score = int(score * 100)
+
+            # exact match check (case-insensitive)
+            is_exact = (j.strip().lower() == c.strip().lower())
+            if is_exact:
+                exact_matches += 1
+
+            numeric_scores.append(score)
+
+            skill_match_scores.append({
+                "job_skill": j,
+                "candidate_skill": c,
+                "match_score": match_score
+            })
+
+    # Overall match score (0–1)
+    overall_score = round(sum(numeric_scores) / len(numeric_scores), 4)
+
+    # Exact match score (0–1)
+    exact_match_score = round(exact_matches / total_pairs, 4)
+
+    return jsonify({
+        "score": overall_score,
+        "exact_match_score": exact_match_score,
+        "skill_match_scores": skill_match_scores
+    })
+
 
 # ------------------- Run Server -------------------
 
